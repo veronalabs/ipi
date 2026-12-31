@@ -1,0 +1,35 @@
+namespace ipi
+
+extern service Mac {
+    fn init() -> () = "ipi_init"
+    fn next_event() -> u32 = "ipi_next"
+    fn display(status: u32) -> () = "ipi_display"
+}
+
+// Native events: no route, checking, verified HTTPS, failed HTTPS, quit.
+pub fn status(event: u32) -> u32 {
+    match event {
+        1 => 1
+        2 => 2
+        3 => 3
+        _ => 4
+    }
+}
+
+pub fn main() -> u8 {
+    provide { Mac } {
+        Mac.init()
+        loop {
+            let event = Mac.next_event()
+            if event == 5 { return 0 }
+            Mac.display(status(event))
+        }
+    }
+}
+
+test "only verified checks are online" {
+    assert status(3) == 3
+    assert status(1) == 1
+    assert status(4) == 4
+    assert status(0) == 4
+}

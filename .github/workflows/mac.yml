@@ -1,0 +1,85 @@
+name: Build Ipi
+on:
+  push:
+    branches: [main]
+    paths: ['app/**', '.github/workflows/mac.yml']
+    tags: ['v[0-9]*']
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  mac:
+    defaults:
+      run:
+        working-directory: app
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.25
+        run: |
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz -o "$RUNNER_TEMP/blood.tar.gz"
+          cd "$RUNNER_TEMP"
+          echo 'd480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566  blood.tar.gz' | shasum -a 256 -c -
+          mkdir compiler
+          tar -xzf blood.tar.gz -C compiler
+          echo "$RUNNER_TEMP/compiler" >> "$GITHUB_PATH"
+      - name: Check and test
+        run: |
+          blood check
+          blood test
+          clang -fsyntax-only -fobjc-arc native/ipi.m
+      - name: Build, test native views and verify disk image
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$(plutil -extract CFBundleShortVersionString raw Info.plist)"
+          fi
+          ./build.sh
+          ./qa.sh
+          ../site/package.sh
+          mkdir build.noindex/mount
+          hdiutil attach -readonly -nobrowse -mountpoint "$PWD/build.noindex/mount" ../site/Ipi.dmg
+          trap 'hdiutil detach "$PWD/build.noindex/mount"' EXIT
+          codesign --verify --strict build.noindex/mount/Ipi.app
+          test "$(readlink build.noindex/mount/Applications)" = /Applications
+          test "$(lipo -archs build.noindex/mount/Ipi.app/Contents/MacOS/ipi)" = arm64
+          (cd ../site && shasum -a 256 Ipi.dmg > Ipi.dmg.sha256)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Ipi-arm64
+          path: |
+            site/Ipi.dmg
+            site/Ipi.dmg.sha256
+          if-no-files-found: error
+  publish:
+    needs: mac
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: Ipi-arm64
+          path: build
+      - name: Publish DMG and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd build
+          shasum -c -a 256 Ipi.dmg.sha256
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/Ipi.dmg"
+          flags=()
+          [[ "$GITHUB_REF_NAME" != *-* ]] || flags+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" Ipi.dmg Ipi.dmg.sha256 \
+            --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" --title "Ipi $GITHUB_REF_NAME" \
+            --notes "[Download Ipi.dmg]($url) · Apple silicon · macOS 15+
+
+          Open the disk image and drag Ipi into Applications. This build is ad hoc signed and not notarized. macOS may block it on first launch."
