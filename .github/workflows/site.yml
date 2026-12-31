@@ -1,0 +1,56 @@
+name: Deploy Ipi
+on:
+  push:
+    branches: [main]
+    paths: ['site/**', '.github/workflows/site.yml']
+  workflow_run:
+    workflows: [Build Ipi]
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pages-${{ github.event_name }}
+  cancel-in-progress: false
+jobs:
+  package:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Assemble site with verified stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/icons
+          cp site/{index.html,style.css,ipi.webp,veronalabs.svg,CNAME} dist/
+          cp site/icons/mono.png dist/icons/
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release download "$tag" -p Ipi.dmg -p Ipi.dmg.sha256 -D dist
+          cd dist
+          sha256sum Ipi.dmg | diff - Ipi.dmg.sha256
+          bytes=$(stat -c %s Ipi.dmg)
+          sed -i -E "s/[0-9]+ KB download/$(((bytes+500)/1000)) KB download/g;s/Preview [0-9.]+/Preview ${tag#v}/g" index.html
+          grep -Fq "Preview ${tag#v}" index.html
+          test "$(cat CNAME)" = ipi.veronalabs.com
+          test "$(grep -c 'href="Ipi.dmg"' index.html)" = 2
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist
+  deploy:
+    needs: package
+    runs-on: ubuntu-latest
+    concurrency: github-pages
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
