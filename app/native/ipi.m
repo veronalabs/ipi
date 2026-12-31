@@ -486,10 +486,10 @@ static Controller *controller;
 - (void)test:(id)sender{message(@"Checking…");check();}
 - (void)link:(NSButton*)sender{
     dismissPanel();
-    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:sender.tag?@"https://github.com/veronalabs/ipi":sender.tag==2?@"https://ipi.veronalabs.com":@"https://veronalabs.com"]];
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:sender.tag==1?@"https://github.com/veronalabs/ipi":sender.tag==2?@"https://ipi.veronalabs.com":@"https://veronalabs.com"]];
 }
 @end
-// Animate only the artwork so the button can receive clicks at zero opacity.
+// Keep the hit area stable while the artwork brightens.
 @interface MakerButton : NSButton
 @property(nonatomic,strong) NSTrackingArea *tracking;
 @property(nonatomic,strong) NSImageView *mark;
