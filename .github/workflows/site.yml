@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
     paths: ['site/**', '.github/workflows/site.yml']
+  release:
+    types: [published]
   workflow_run:
     workflows: [Build Ipi]
     types: [completed]

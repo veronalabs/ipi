@@ -8,6 +8,7 @@ stage=$(mktemp -d "$build/package.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/root"
 ditto "$app" "$stage/root/Ipi.app"
+cp ../LICENSE "$stage/root/LICENSE.txt"
 ln -s /Applications "$stage/root/Applications"
 printf 'com.veronalabs.ipi.%s' "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" > "$stage/root/.ipi-installer"
 hdiutil create -quiet -volname Ipi -srcfolder "$stage/root" -fs HFS+ -format UDZO "$stage/Ipi.dmg"
