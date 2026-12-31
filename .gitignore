@@ -1,0 +1,14 @@
+.DS_Store
+.blood/
+.playwright-cli/
+app/build.noindex/
+app/ipi
+output/
+preview/
+site/dist/
+site/*.dmg
+site/*.sha256
+site/icons/*
+!site/icons/mono.png
+site/icon.svg
+site/ipi-us.png
