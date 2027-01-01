@@ -1,13 +1,13 @@
 Package {
     name: "ipi"
-    version: "0.5.0"
+    version: "0.6.0"
     entry: "ipi.main"
     ffi: Ffi {
         symbols: ["ipi_*"]
         macos: Link {
             c_sources: ["native/ipi.m"]
             c_flags: ["-fobjc-arc"]
-            frameworks: ["AppKit", "Foundation", "Network", "QuartzCore", "ServiceManagement", "UserNotifications"]
+            frameworks: ["AppKit", "Foundation", "Network", "SystemConfiguration", "QuartzCore", "ServiceManagement", "UserNotifications"]
         }
     }
 }

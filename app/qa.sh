@@ -8,5 +8,5 @@ plutil -replace CFBundleIdentifier -string com.veronalabs.ipi.qa "$app/Info.plis
 plutil -replace CFBundleName -string IpiQA "$app/Info.plist"
 cp ../site/veronalabs.svg "$app/Resources/"
 cp build.noindex/mono.icns "$app/Resources/Ipi.icns"
-clang -DIPI_QA -fobjc-arc -framework AppKit -framework Network -framework QuartzCore -framework ServiceManagement -framework UserNotifications native/ipi.m -o "$app/MacOS/ipi"
+clang -DIPI_QA -fobjc-arc -framework AppKit -framework Network -framework SystemConfiguration -framework QuartzCore -framework ServiceManagement -framework UserNotifications native/ipi.m -o "$app/MacOS/ipi"
 "$app/MacOS/ipi"

@@ -1,14 +1,24 @@
 #import <AppKit/AppKit.h>
 #import <Network/Network.h>
+#import <SystemConfiguration/SystemConfiguration.h>
 #import <QuartzCore/QuartzCore.h>
 #include <ifaddrs.h>
+#include <net/if.h>
+#include <netdb.h>
 #include <arpa/inet.h>
 
 static NSStatusItem *item;
 static NSPanel *pop;
-static NSTextField *state,*ip,*place,*local,*latency,*feedback;
+static NSTextField *state,*ip,*ip6,*place,*latency,*feedback;
 static NSView *dot;
-static NSButton *copyButton;
+static NSButton *copyButton,*copy6;
+static NSString *otherAddress,*activeInterface;
+static int requestedFamily;
+static NSView *details;
+static NSTextField *localAddressLabel,*interfaceLabel;
+static NSButton *moreButton;
+static NSView *footer;
+static NSString *interfaceType;
 static NSMutableArray<NSNumber *> *events,*samples;
 static nw_path_monitor_t monitor;
 static nw_connection_t probe;
@@ -42,43 +52,50 @@ static Trace *trace;
 }
 @end
 
-static NSString *localIP(NSString *iface) {
+static void updateLocalDetails(void){
+    if(!details || details.hidden)return;
+    NSString *addressText=nil;
     struct ifaddrs *list=NULL;
-    NSString *result=@"—";
-    if(getifaddrs(&list))return result;
-    for(struct ifaddrs *a=list;a;a=a->ifa_next){
-        if(!a->ifa_addr || ![iface isEqualToString:@(a->ifa_name)])continue;
-        int family=a->ifa_addr->sa_family;
-        char buf[INET6_ADDRSTRLEN];
-        if(family==AF_INET && inet_ntop(family,&((struct sockaddr_in*)a->ifa_addr)->sin_addr,buf,sizeof buf)){
-            result=@(buf); break;
+    if(activeInterface && getifaddrs(&list)==0){
+        for(struct ifaddrs *a=list;a;a=a->ifa_next){
+            if(!a->ifa_addr || !(a->ifa_flags & IFF_UP) || ![activeInterface isEqual:@(a->ifa_name)])continue;
+            int family=a->ifa_addr->sa_family;
+            if(family!=AF_INET && family!=AF_INET6)continue;
+            char name[NI_MAXHOST];
+            if(getnameinfo(a->ifa_addr,a->ifa_addr->sa_len,name,sizeof(name),NULL,0,NI_NUMERICHOST))continue;
+            if(family==AF_INET){addressText=@(name);break;}
+            if(!addressText || !IN6_IS_ADDR_LINKLOCAL(&((struct sockaddr_in6*)a->ifa_addr)->sin6_addr))addressText=@(name);
         }
-        if(family==AF_INET6){
-            struct in6_addr *v=&((struct sockaddr_in6*)a->ifa_addr)->sin6_addr;
-            if(!IN6_IS_ADDR_LINKLOCAL(v)&&inet_ntop(family,v,buf,sizeof buf))result=@(buf);
-        }
+        freeifaddrs(list);
     }
-    freeifaddrs(list);return result;
+    localAddressLabel.stringValue=addressText?:@"—";
+    localAddressLabel.toolTip=addressText;
+    interfaceLabel.stringValue=interfaceType && activeInterface?[NSString stringWithFormat:@"%@ · %@",interfaceType,activeInterface]:activeInterface?:@"—";
+    interfaceLabel.toolTip=interfaceLabel.stringValue;
 }
 #import <ServiceManagement/ServiceManagement.h>
 #import <UserNotifications/UserNotifications.h>
 
 static NSUserDefaults *defaults;
 static NSView *root,*view,*mainView,*prefs;
+static NSImageView *matchIcon;
 static NSTextField *zoneLabel,*localTime,*macZone,*isp,*kind,*match,*settingsMessage;
 static NSString *flag,*countryCode,*city,*zone,*previousIP,*providerIP;
+static NSString *syncIP,*syncStatus;
+static NSTask *zoneTask;
 static NSDate *lastCheck,*providerDate;
-static NSTimer *background;
+static SCDynamicStoreRef networkStore;
+static NSURLSession *lookupSession;
 static NSInteger tab;
 static BOOL testing,settingsOpen,loading,providerLoading;
 static BOOL geoDelayed,stale;
 static NSUInteger requestID,retries;
 static NSURLSessionDataTask *geoTask,*traceTask;
-static NSArray *layouts,*databases,*dbKeys,*intervals;
+static NSArray *layouts,*databases,*dbKeys;
 #include "panel.h"
 static void check(void);
 static void showSettings(BOOL visible);
-static void schedule(void);
+static void showDetails(void);
 static void updateCheck(void);
 static void loadProvider(void);
 
@@ -102,6 +119,14 @@ static NSString *countryFlag(NSString *code){
     }
     return [[NSString alloc]initWithBytes:chars length:8 encoding:NSUTF32LittleEndianStringEncoding];
 }
+static void showZoneStatus(NSString *status,BOOL matches){
+    match.stringValue=status;
+    matchIcon.hidden=!matches;
+    if(matches){
+        CGFloat width=ceil([status sizeWithAttributes:@{NSFontAttributeName:match.font}].width);
+        matchIcon.frame=NSMakeRect(NSMaxX(match.frame)-width-22,NSMinY(match.frame)+1,14,14);
+    }
+}
 static void clockText(void){
     NSTimeZone *tz=zone?[NSTimeZone timeZoneWithName:zone]:nil;
     NSTimeZone *here=NSTimeZone.localTimeZone;
@@ -109,7 +134,7 @@ static void clockText(void){
     zoneLabel.stringValue=zone?:@"—";
     if(!tz){
         localTime.stringValue=@"—";
-        match.stringValue=address?@"IP estimate":@"";
+        showZoneStatus(address?@"IP estimate":@"",NO);
         return;
     }
     NSDate *now=NSDate.date;
@@ -120,7 +145,51 @@ static void clockText(void){
     NSString *minutes=offset%60?[NSString stringWithFormat:@":%02ld",labs(offset)%60]:@"";
     localTime.stringValue=[NSString stringWithFormat:@"%@%@ · UTC%@%ld%@",city?[city stringByAppendingString:@" · "]:@"",[fmt stringFromDate:now],offset<0?@"−":@"+",labs(offset)/60,minutes];
     localTime.toolTip=localTime.stringValue;
-    match.stringValue=stale?@"Last known location":[tz.name isEqual:here.name]?@"Time zones match":@"Time zones differ";
+    BOOL matches=!stale && [tz.name isEqual:here.name];
+    showZoneStatus(stale?@"Last known location":matches?@"Time zones match":@"Time zones differ",matches);
+}
+static void syncFeedback(NSString *status){
+    syncStatus=status;
+    if(settingsOpen && tab==0)settingsMessage.stringValue=status?:@"";
+}
+static void resetZoneSync(void){
+    if(zoneTask.running)[zoneTask terminate];
+    zoneTask=nil;
+    syncIP=nil;
+    syncFeedback(nil);
+}
+static void syncTimeZone(void){
+    if(![defaults boolForKey:@"SyncTimeZone"] || !address || stale || geoDelayed)return;
+    if([syncIP isEqual:address])return;
+    if(!zone || !([NSTimeZone.knownTimeZoneNames containsObject:zone] || [zone isEqual:@"UTC"]))return;
+    syncIP=address;
+    if([NSTimeZone.systemTimeZone.name isEqual:zone])return;
+    if(testing)return;
+    // Pass the validated identifier as data to a fixed AppleScript.
+    NSTask *task=[NSTask new];
+    task.executableURL=[NSURL fileURLWithPath:@"/usr/bin/osascript"];
+    NSString *script=@"on run argv\n"
+        "do shell script (\"/usr/sbin/systemsetup -settimezone \" & quoted form of (item 1 of argv)) "
+        "with administrator privileges with prompt \"Ipi wants to sync your Mac time zone with your public IP.\"\nend run";
+    task.arguments=@[@"-e",script,zone];
+    NSString *target=zone;
+    task.terminationHandler=^(NSTask *finished){
+        dispatch_async(dispatch_get_main_queue(),^{
+            if(finished!=zoneTask)return;
+            zoneTask=nil;
+            [NSTimeZone resetSystemTimeZone];
+            clockText();
+            BOOL applied=finished.terminationStatus==0 && [NSTimeZone.systemTimeZone.name isEqual:target];
+            syncFeedback(applied?@"Mac time zone synced.":@"Sync failed. Toggle off and on to retry.");
+        });
+    };
+    zoneTask=task;
+    if([task launchAndReturnError:nil]){
+        syncFeedback(@"Waiting for administrator approval…");
+    }else{
+        zoneTask=nil;
+        syncFeedback(@"Sync failed. Toggle off and on to retry.");
+    }
 }
 static void ageText(void){
     if(stale){feedback.stringValue=@"Last known IP";return;}
@@ -197,14 +266,28 @@ static void ping(void){
     nw_connection_start(probe);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,4*NSEC_PER_SEC),dispatch_get_main_queue(),^{finish(NO);});
 }
-static NSURLSessionDataTask *requestJSON(NSString *url,void (^callback)(NSDictionary *)){
+static NSURLSessionDataTask *requestJSON(NSURLSession *client,NSString *url,void (^callback)(NSDictionary *)){
     NSURL *target=[NSURL URLWithString:url];
-    NSURLSessionDataTask *task=[session dataTaskWithURL:target completionHandler:^(NSData *data,NSURLResponse *r,NSError *err){
+    NSURLSessionDataTask *task=[client dataTaskWithURL:target completionHandler:^(NSData *data,NSURLResponse *r,NSError *err){
         BOOL ok=!err && data && [(NSHTTPURLResponse*)r statusCode]==200 && [r.URL.host isEqual:target.host];
         NSDictionary *result=ok?dictionary([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]):@{};
         dispatch_async(dispatch_get_main_queue(),^{callback(result);});
     }];
     [task resume];return task;
+}
+static BOOL sameIPAddress(NSString *left,NSString *right){
+    if(!left || !right)return NO;
+    for(NSNumber *family in @[@(AF_INET),@(AF_INET6)]){
+        unsigned char a[16],b[16];
+        int af=family.intValue;
+        if(inet_pton(af,left.UTF8String,a)==1 && inet_pton(af,right.UTF8String,b)==1)
+            return memcmp(a,b,af==AF_INET?4:16)==0;
+    }
+    return NO;
+}
+static NSString *providerName(NSDictionary *response){
+    return stringValue(dictionary(response[@"asn"])[@"org"])?:stringValue(dictionary(response[@"company"])[@"name"])
+        ?:stringValue(response[@"company"])?:stringValue(response[@"asn"]);
 }
 static void loadProvider(void){
     if(testing)return;
@@ -216,16 +299,16 @@ static void loadProvider(void){
     if(providerLoading)return;
     providerLoading=YES;isp.stringValue=@"Looking up…";kind.stringValue=@"—";
     NSString *expected=address;
-    requestJSON(@"https://api.ipapi.is/",^(NSDictionary *d){
+    requestJSON(session, [@"https://api.ipapi.is/?q=" stringByAppendingString:expected],^(NSDictionary *d){
         providerLoading=NO;
         if(![address isEqual:expected]||![defaults boolForKey:@"NetworkInfo"]){loadProvider();return;}
-        if(![stringValue(d[@"ip"]) isEqual:expected]){providerIP=nil;isp.stringValue=@"Unavailable";updateIcon();return;}
+        if(!sameIPAddress(stringValue(d[@"ip"]),expected)){providerIP=nil;isp.stringValue=@"Unavailable";updateIcon();return;}
         providerIP=expected;providerDate=NSDate.date;
         NSDictionary *asn=dictionary(d[@"asn"]), *company=dictionary(d[@"company"]);
-        isp.stringValue=stringValue(asn[@"org"])?:stringValue(company[@"name"])?:@"Unavailable";
+        isp.stringValue=providerName(d)?:@"Unavailable";
         isp.toolTip=isp.stringValue;
         NSString *type=stringValue(company[@"type"])?:stringValue(asn[@"type"]);
-        kind.stringValue=[d[@"is_datacenter"] isEqual:@YES]?@"Data center":[type.lowercaseString isEqual:@"isp"]?@"ISP":type.capitalizedString?:@"Unknown";
+        kind.stringValue=[d[@"is_datacenter"] isEqual:@YES]?@"Data center":[type.lowercaseString isEqual:@"isp"]?@"ISP":type.capitalizedString?:@"—";
         updateIcon();
     });
 }
@@ -235,6 +318,35 @@ static void notifyChange(void){
     content.title=@"Ipi";content.body=@"Your public IP address changed.";
     [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:[UNNotificationRequest requestWithIdentifier:@"IPChange" content:content trigger:nil] withCompletionHandler:nil];
 }
+static BOOL matchesFamily(NSString *value,int family){
+    unsigned char bytes[16];
+    return value && inet_pton(family,value.UTF8String,bytes)==1;
+}
+static void displayPublicAddresses(void){
+    NSString *v4=matchesFamily(address,AF_INET)?address:otherAddress;
+    NSString *v6=matchesFamily(address,AF_INET6)?address:otherAddress;
+    if(!matchesFamily(v4,AF_INET))v4=nil;
+    if(!matchesFamily(v6,AF_INET6))v6=nil;
+    ip.stringValue=v4?:@"—";ip.toolTip=v4;
+    ip6.stringValue=v6.length>18?[NSString stringWithFormat:@"%@…%@",[v6 substringToIndex:9],[v6 substringFromIndex:v6.length-4]]:v6?:@"—";
+    ip6.toolTip=v6;ip6.accessibilityValue=v6?:@"—";
+    copyButton.enabled=v4!=nil && !stale;
+    copy6.enabled=v6!=nil && !stale;
+}
+static void lookupOtherFamily(void){
+    int family=matchesFamily(address,AF_INET)?AF_INET6:AF_INET;
+    if(requestedFamily==family)return;
+    requestedFamily=family;otherAddress=nil;
+    if(testing)return;
+    NSUInteger token=requestID;
+    NSString *url=family==AF_INET?@"https://api.ipify.org?format=json":@"https://api6.ipify.org?format=json";
+    requestJSON(lookupSession,url,^(NSDictionary *result){
+        if(token!=requestID || requestedFamily!=family)return;
+        NSString *candidate=stringValue(result[@"ip"]);
+        otherAddress=matchesFamily(candidate,family)?candidate:nil;
+        displayPublicAddresses();
+    });
+}
 static void handleLookup(NSDictionary *d){
     NSString *value=stringValue(d[@"ip"]);
     unsigned char buf[16];
@@ -242,8 +354,10 @@ static void handleLookup(NSDictionary *d){
         address=nil;emit(4);return;
     }
     address=value;lastCheck=NSDate.date;stale=NO;geoDelayed=NO;
+    if(syncIP && ![syncIP isEqual:value])resetZoneSync();
     notifyChange();previousIP=value;
     city=stringValue(d[@"city"]);zone=stringValue(d[@"timezone"]);
+    syncTimeZone();
     countryCode=stringValue(d[@"country_code"]).uppercaseString;
     flag=countryFlag(countryCode);
     NSMutableArray *parts=[NSMutableArray array];
@@ -251,8 +365,8 @@ static void handleLookup(NSDictionary *d){
     if(stringValue(d[@"country"]))[parts addObject:d[@"country"]];
     NSString *name=parts.count?[parts componentsJoinedByString:@", "]:@"Location unavailable";
     place.stringValue=flag.length?[NSString stringWithFormat:@"%@  %@",flag,name]:name;
-    place.toolTip=@"Approximate location of your public IP";
-    loadProvider();emit(3);
+    place.toolTip=[NSString stringWithFormat:@"Estimated location for %@",address];
+    lookupOtherFamily();loadProvider();emit(3);
 }
 // A TCP handshake measures latency. Only a valid HTTPS response establishes connectivity.
 static BOOL validAddress(NSString *value){
@@ -281,7 +395,7 @@ static void applyTrace(NSDictionary *fields){
         if(code.length==2)minimal[@"country"]=[NSLocale.currentLocale localizedStringForCountryCode:code]?:code;
         handleLookup(minimal);
     }else{
-        lastCheck=NSDate.date;stale=NO;emit(3);
+        lastCheck=NSDate.date;stale=NO;lookupOtherFamily();emit(3);
     }
     geoDelayed=YES;
 }
@@ -292,8 +406,27 @@ static void retryLater(NSUInteger token){
         if(requestID==token && routed && !loading)check();
     });
 }
+static NSButton *refreshButton,*settingsAction;
+static NSProgressIndicator *refreshSpinner,*settingsSpinner;
+static BOOL updateLoading;
+static NSProgressIndicator *spinnerInButton(NSButton *button,CGFloat x){
+    NSProgressIndicator *spinner=[[NSProgressIndicator alloc]initWithFrame:NSMakeRect(x,7,14,14)];
+    spinner.style=NSProgressIndicatorStyleSpinning;spinner.controlSize=NSControlSizeSmall;
+    spinner.displayedWhenStopped=NO;[button addSubview:spinner];return spinner;
+}
+static void updateSpinners(void){
+    if(loading)[refreshSpinner startAnimation:nil];else [refreshSpinner stopAnimation:nil];
+    refreshButton.imagePosition=loading?NSNoImage:NSImageLeading;
+    refreshButton.title=loading?@"     Checking…":@" Check again";
+    BOOL busy=tab==3?updateLoading:loading;
+    if(busy)[settingsSpinner startAnimation:nil];else [settingsSpinner stopAnimation:nil];
+    settingsAction.enabled=!busy;
+}
+static void setLoading(BOOL busy){
+    loading=busy;updateSpinners();
+}
 static void resetRequests(void){
-    requestID++;retries=0;loading=stale=geoDelayed=NO;
+    requestID++;retries=0;stale=geoDelayed=NO;setLoading(NO);
     [geoTask cancel];[traceTask cancel];geoTask=traceTask=nil;
 }
 static void check(void){
@@ -301,8 +434,15 @@ static void check(void){
     if(!routed){emit(1);return;}
     ping();
     if(loading)return;
+    requestedFamily=0;otherAddress=nil;displayPublicAddresses();
+    [lookupSession invalidateAndCancel];
+    NSURLSessionConfiguration *config=NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    config.URLCache=nil;
+    config.requestCachePolicy=NSURLRequestReloadIgnoringLocalCacheData;
+    config.timeoutIntervalForRequest=12;config.timeoutIntervalForResource=16;
+    lookupSession=[NSURLSession sessionWithConfiguration:config];
     NSUInteger token=++requestID;
-    loading=YES;ageText();
+    setLoading(YES);ageText();
     if(!address && current!=3)emit(2);
     __block BOOL geoDone=NO,traceDone=NO,started=NO;
     __block NSDictionary *fallback=nil;
@@ -312,49 +452,73 @@ static void check(void){
         NSURL *url=[NSURL URLWithString:@"https://geo.wp-statistics.com/cdn-cgi/trace"];
         NSMutableURLRequest *req=[NSMutableURLRequest requestWithURL:url];
         req.timeoutInterval=6;
-        traceTask=[session dataTaskWithRequest:req completionHandler:^(NSData *data,NSURLResponse *r,NSError *error){
+        traceTask=[lookupSession dataTaskWithRequest:req completionHandler:^(NSData *data,NSURLResponse *r,NSError *error){
             NSString *body=(!error && [r.URL.host isEqual:host] && [(NSHTTPURLResponse*)r statusCode]==200 && data.length<8192)?
                 [[NSString alloc]initWithData:data encoding:NSUTF8StringEncoding]:nil;
             dispatch_async(dispatch_get_main_queue(),^{
                 if(token!=requestID || !loading)return;
                 traceDone=YES;fallback=traceFields(body);
                 if(fallback || geoDone)applyTrace(fallback);
-                if(geoDone){loading=NO;retryLater(token);}
+                if(geoDone){setLoading(NO);retryLater(token);}
             });
         }];
         [traceTask resume];
     };
     NSString *db=dbKeys[indexFor(@"Database",dbKeys)];
     NSString *url=[NSString stringWithFormat:@"https://%@/api/lookup?format=json&db=%@",host,db];
-    geoTask=requestJSON(url,^(NSDictionary *d){
+    geoTask=requestJSON(lookupSession,url,^(NSDictionary *d){
         if(token!=requestID)return;
         geoDone=YES;
         if(validAddress(stringValue(d[@"ip"]))){
-            loading=NO;retries=0;
+            setLoading(NO);retries=0;
             [traceTask cancel];handleLookup(d);
         }else if(traceDone){
-            loading=NO;
+            setLoading(NO);
             if(!fallback)applyTrace(nil);
             retryLater(token);
         }else startTrace();
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2500*NSEC_PER_MSEC),dispatch_get_main_queue(),startTrace);
 }
-static void schedule(void){
-    [background invalidate];
-    NSInteger seconds=[intervals[indexFor(@"Interval",intervals)] integerValue];
-    background=[NSTimer scheduledTimerWithTimeInterval:seconds repeats:YES block:^(NSTimer *t){if(routed)check();}];
-    background.tolerance=MIN(10,seconds/10);
+// Path, tunnel and proxy changes often arrive in a burst during one VPN switch.
+static void networkChanged(void){
+    resetRequests();
+    if(probe)nw_connection_cancel(probe);
+    probe=nil;
+    address=otherAddress=nil;requestedFamily=0;
+    updateLocalDetails();
+    emit(routed?2:1);
+    if(!routed)return;
+    NSUInteger generation=requestID;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,750*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        if(generation==requestID)check();
+    });
+}
+static void configurationChanged(SCDynamicStoreRef store,CFArrayRef keys,void *context){
+    networkChanged();
+}
+static void observeNetworkConfiguration(void){
+    networkStore=SCDynamicStoreCreate(NULL,CFSTR("Ipi network changes"),configurationChanged,NULL);
+    if(networkStore){
+        NSArray *patterns=@[@"State:/Network/Global/(IPv4|IPv6|DNS|Proxies)",
+                            @"State:/Network/(Service|Interface)/[^/]+/(IPv4|IPv6|PPP|IPSec|VPN|DNS|Proxies)"];
+        SCDynamicStoreSetNotificationKeys(networkStore,NULL,(__bridge CFArrayRef)patterns);
+        SCDynamicStoreSetDispatchQueue(networkStore,dispatch_get_main_queue());
+    }
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidWakeNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){networkChanged();}];
 }
 static void message(NSString *s){
     settingsMessage.stringValue=s;settingsMessage.toolTip=s;
 }
 static void updateCheck(void){
-    if(testing)return;
+    if(testing || updateLoading)return;
+    updateLoading=YES;updateSpinners();
     [defaults setObject:NSDate.date forKey:@"LastUpdateCheck"];
     [defaults setObject:@"Checking…" forKey:@"UpdateResult"];
     if(tab==3)message(@"Checking…");
-    requestJSON(@"https://api.github.com/repos/veronalabs/ipi/releases/latest",^(NSDictionary *d){
+    requestJSON(session,@"https://api.github.com/repos/veronalabs/ipi/releases/latest",^(NSDictionary *d){
+        updateLoading=NO;updateSpinners();
         NSString *v=stringValue(d[@"tag_name"]);
         if([v hasPrefix:@"v"])v=[v substringFromIndex:1];
         NSString *localVersion=[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
@@ -432,9 +596,10 @@ static Controller *controller;
     [self openPanel:NO];
 }
 
-- (void)refresh:(id)sender{check();}
+- (void)details:(id)sender{showDetails();}
+- (void)refresh:(id)sender{resetRequests();check();}
 - (void)copyIP:(id)sender{
-    NSString *text=sender==copyButton?address:local.stringValue;
+    NSString *text=sender==copyButton?ip.toolTip:ip6.toolTip;
     if(!text || [text isEqual:@"—"])return;
     [NSPasteboard.generalPasteboard clearContents];
     [NSPasteboard.generalPasteboard setString:text forType:NSPasteboardTypeString];
@@ -446,9 +611,8 @@ static Controller *controller;
 - (void)settings:(id)sender{showSettings(!settingsOpen);}
 - (void)chooseTab:(NSButton*)sender{tab=sender.tag;showSettings(YES);}
 - (void)choose:(NSPopUpButton*)sender{
-    NSString *key=@[@"Interval",@"Layout",@"Database"][sender.tag];
+    NSString *key=sender.tag==1?@"Layout":@"Database";
     [defaults setInteger:sender.indexOfSelectedItem forKey:key];
-    if(sender.tag==0)schedule();
     if(sender.tag==1)updateIcon();
     if(sender.tag==2){resetRequests();check();showSettings(YES);message(@"Checking…");}
 }
@@ -475,6 +639,10 @@ static Controller *controller;
         return;
     }
     [defaults setBool:on forKey:key];
+    if([key isEqual:@"SyncTimeZone"]){
+        resetZoneSync();
+        if(on){syncTimeZone();if(!syncIP)check();}
+    }
     if([key isEqual:@"NetworkInfo"])loadProvider();
     if([key isEqual:@"Updates"] && on)updateCheck();
     updateIcon();
@@ -520,8 +688,18 @@ static Controller *controller;
 @implementation Sheet
 -(BOOL)isFlipped{return YES;}
 @end
+@interface PanelLabel : NSTextField @end
+@implementation PanelLabel
+- (void)setStringValue:(NSString *)value{
+    BOOL wasMissing=[self.stringValue isEqual:@"—"];
+    [super setStringValue:value];
+    if([value isEqual:@"—"])self.textColor=NSColor.secondaryLabelColor;
+    else if(wasMissing)self.textColor=NSColor.labelColor;
+}
+@end
 static NSTextField *label(NSString *text,int x,int y,int w,int size,BOOL right){
-    NSTextField *l=[NSTextField labelWithString:text];
+    NSTextField *l=[[PanelLabel alloc]initWithFrame:NSZeroRect];
+    l.editable=NO;l.selectable=NO;l.bordered=NO;l.drawsBackground=NO;l.stringValue=text;
     l.frame=NSMakeRect(x,y,w,size+6);l.font=[NSFont systemFontOfSize:size weight:NSFontWeightRegular];
     l.alignment=right?NSTextAlignmentRight:NSTextAlignmentLeft;
     l.lineBreakMode=NSLineBreakByTruncatingMiddle;
@@ -554,6 +732,8 @@ static void imageView(NSImage *img,int x,int y,int w,CGFloat opacity){
 static void setting(NSString *name,NSString *key,int y){
     label(name,17,y+2,230,13,NO);
     NSSwitch *s=[[NSSwitch alloc]initWithFrame:NSMakeRect(252,y,42,22)];
+    s.controlSize=NSControlSizeMini;[s sizeToFit];
+    [s setFrameOrigin:NSMakePoint(294-NSWidth(s.frame),y+(22-NSHeight(s.frame))/2)];
     s.identifier=key;s.target=controller;s.action=@selector(change:);
     s.accessibilityLabel=name;
     s.state=[key isEqual:@"Login"]?(!testing && SMAppService.mainAppService.status==SMAppServiceStatusEnabled):[defaults boolForKey:key];
@@ -566,15 +746,22 @@ static void picker(NSString *name,NSArray *choices,NSString *key,int tag,int y){
     p.tag=tag;p.target=controller;p.action=@selector(choose:);p.accessibilityLabel=name;
     [view addSubview:p];
 }
+static void tooltip(NSString *text,int x,int y){
+    NSImageView *hint=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"info.circle" accessibilityDescription:text]];
+    hint.frame=NSMakeRect(x,y,15,15);hint.contentTintColor=NSColor.secondaryLabelColor;
+    hint.toolTip=text;[view addSubview:hint];
+}
 static void primary(NSString *text,SEL action,int y){
     NSButton *b=button(nil,text,action,18,y,276);
     b.wantsLayer=YES;b.layer.cornerRadius=9;b.layer.backgroundColor=mint().CGColor;
+    settingsAction=b;settingsSpinner=spinnerInButton(b,15);updateSpinners();
     b.contentTintColor=NSColor.blackColor;b.appearance=[NSAppearance appearanceNamed:NSAppearanceNameAqua];
 }
 static void showSettings(BOOL visible){
     settingsOpen=visible;mainView.hidden=visible;
+    [settingsSpinner stopAnimation:nil];settingsSpinner=nil;settingsAction=nil;
     [prefs removeFromSuperview];settingsMessage=nil;
-    int height=visible?((int[]){278,216,382,408})[tab]:386;
+    int height=visible?((int[]){273,216,306,408})[tab]:(details.hidden?408:458);
     NSSize size=NSMakeSize(312,height);
     [root setFrameSize:size];
     alignPanel();
@@ -604,21 +791,21 @@ static void showSettings(BOOL visible){
     }
     if(tab==0){
         setting(@"Open at login",@"Login",95);
-        picker(@"Refresh interval",@[@"30 sec",@"1 min",@"5 min",@"15 min"],@"Interval",0,131);
-        setting(@"Notify on IP change",@"Alerts",170);
-        settingsMessage=center(@"",207,11);
+        setting(@"Notify on IP change",@"Alerts",131);
+        setting(@"Sync Mac time zone with IP",@"SyncTimeZone",170);
+        tooltip(@"macOS may ask for administrator approval.",189,173);
+        settingsMessage=center(syncStatus?:@"",201,11);
     }else if(tab==1){
         picker(@"Menu bar layout",layouts,@"Layout",1,94);
         setting(@"Show status dot",@"Dot",132);
     }else if(tab==2){
         picker(@"Geo IP database",databases,@"Database",2,95);
-        caption(@"Location via geo.wp-statistics.com",17,128,280);
-        primary(@"Test selected database",@selector(test:),157);
-        settingsMessage=center(address?place.stringValue:@"",196,12);
-        divider(224);
-        setting(@"ISP and network type",@"NetworkInfo",241);
-        caption(@"Optional lookup via ipapi.is. This service",17,274,282);
-        caption(@"will see your public IP address.",17,294,282);
+        tooltip(@"Location via geo.wp-statistics.com",121,100);
+        primary(@"Test selected database",@selector(test:),132);
+        settingsMessage=center(address?place.stringValue:@"",171,12);
+        divider(199);
+        setting(@"ISP and network type",@"NetworkInfo",216);
+        tooltip(@"Optional lookup via ipapi.is. This service will see your public IP address.",151,219);
     }else{
         imageView(NSApp.applicationIconImage,120,87,72,1);
         center(@"Ipi",160,21).font=[NSFont boldSystemFontOfSize:21];
@@ -643,8 +830,29 @@ static void showSettings(BOOL visible){
     maker.accessibilityLabel=@"VeronaLabs website";maker.toolTip=@"https://veronalabs.com";
     button(nil,@"Quit Ipi",@selector(quit:),230,height-37,73);
 }
+static void setMoreTitle(BOOL expanded){
+    NSColor *color=NSColor.secondaryLabelColor;
+    NSMutableAttributedString *title=[[NSMutableAttributedString alloc]initWithString:@"More info  " attributes:@{
+        NSFontAttributeName:moreButton.font,NSForegroundColorAttributeName:color}];
+    NSImage *symbol=[NSImage imageWithSystemSymbolName:expanded?@"chevron.up.circle":@"chevron.down.circle" accessibilityDescription:nil];
+    symbol=[symbol imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[color]]];
+    NSTextAttachment *attachment=[NSTextAttachment new];
+    attachment.image=symbol;attachment.bounds=NSMakeRect(0,-2,13,13);
+    [title appendAttributedString:[NSAttributedString attributedStringWithAttachment:attachment]];
+    moreButton.attributedTitle=title;
+    moreButton.accessibilityLabel=@"More info";
+    [moreButton setAccessibilityExpanded:expanded];
+}
+static void showDetails(void){
+    BOOL expand=details.hidden;
+    details.hidden=!expand;
+    setMoreTitle(expand);
+    [footer setFrameOrigin:NSMakePoint(0,expand?409:359)];
+    showSettings(NO);
+    updateLocalDetails();
+}
 static void mainPanel(void){
-    root=[[Sheet alloc]initWithFrame:NSMakeRect(0,0,312,386)];
+    root=[[Sheet alloc]initWithFrame:NSMakeRect(0,0,312,408)];
     root.frameOrigin=NSMakePoint(0,11);
     root.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     mainView=[[Sheet alloc]initWithFrame:root.bounds];view=mainView;[root addSubview:view];
@@ -652,22 +860,45 @@ static void mainPanel(void){
     dot=[[NSView alloc]initWithFrame:NSMakeRect(19,22,9,9)];dot.wantsLayer=YES;dot.layer.cornerRadius=4.5;[view addSubview:dot];
     state=label(@"Checking…",34,16,112,15,NO);state.font=[NSFont boldSystemFontOfSize:15];
     match=label(@"",143,18,152,12,YES);match.textColor=NSColor.secondaryLabelColor;
-    caption(@"Public IP",17,56,70);
+    matchIcon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"checkmark.circle.fill" accessibilityDescription:nil]];
+    matchIcon.contentTintColor=mint();matchIcon.hidden=YES;[view addSubview:matchIcon];
+    caption(@"Public IPv4",17,56,80);
     ip=label(@"—",80,52,182,18,YES);
-    copyButton=button(@"doc.on.doc",@"",@selector(copyIP:),263,49,38);copyButton.toolTip=@"Copy public IP";copyButton.accessibilityLabel=copyButton.toolTip;
-    place=label(@"Looking up location…",17,82,278,14,NO);place.textColor=[NSColor colorWithWhite:.86 alpha:1];
-    divider(113);
-    zoneLabel=row(@"Time zone",126);localTime=row(@"Local time",154);macZone=row(@"Mac time zone",182);
-    divider(211);
-    isp=row(@"ISP / host",224);kind=row(@"Network type",252);local=row(@"Local IP",280);
-    button(nil,@"",@selector(copyIP:),105,275,190).toolTip=@"Copy local IP";
-    caption(@"Latency",17,308,90);latency=label(@"—",217,308,78,13,YES);
+    copyButton=button(@"doc.on.doc",@"",@selector(copyIP:),263,49,38);copyButton.toolTip=@"Copy public IPv4";copyButton.accessibilityLabel=copyButton.toolTip;
+    ip.font=[NSFont monospacedSystemFontOfSize:17 weight:NSFontWeightSemibold];
+    caption(@"Public IPv6",17,80,100);
+    copy6=button(@"doc.on.doc",@"",@selector(copyIP:),263,75,38);copy6.toolTip=@"Copy public IPv6";copy6.accessibilityLabel=copy6.toolTip;
+    for(NSButton *copy in @[copyButton,copy6]){
+        copy.image=[copy.image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:10 weight:NSFontWeightRegular]];
+        copy.imageScaling=NSImageScaleNone;copy.contentTintColor=NSColor.secondaryLabelColor;
+    }
+    ip6=label(@"—",98,80,164,13,YES);ip6.font=[NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular];
+    place=label(@"Looking up location…",17,104,278,14,NO);place.textColor=[NSColor colorWithWhite:.86 alpha:1];
+    divider(135);
+    zoneLabel=row(@"Time zone",148);localTime=row(@"Local time",176);macZone=row(@"Mac time zone",204);
+    divider(233);
+    isp=row(@"ISP / host",246);kind=row(@"Network type",274);
+    caption(@"Latency",17,300,90);latency=label(@"—",217,300,78,13,YES);
     latency.toolTip=@"TCP connection time to geo.wp-statistics.com:443, including DNS";
-    trace=[[Trace alloc]initWithFrame:NSMakeRect(111,307,85,21)];[view addSubview:trace];
-    divider(337);
-    button(@"arrow.clockwise",@" Check again",@selector(refresh:),14,347,113);
-    feedback=label(@"",132,353,126,12,YES);feedback.textColor=NSColor.secondaryLabelColor;
-    NSButton *gear=button(@"gearshape",@"",@selector(settings:),262,347,40);gear.toolTip=@"Settings";gear.accessibilityLabel=gear.toolTip;
+    trace=[[Trace alloc]initWithFrame:NSMakeRect(111,299,85,21)];[view addSubview:trace];
+    moreButton=button(nil,@"More info",@selector(details:),106,325,100);
+    moreButton.alignment=NSTextAlignmentCenter;
+    moreButton.font=[NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    setMoreTitle(NO);
+    details=[[Sheet alloc]initWithFrame:NSMakeRect(0,359,312,48)];
+    [mainView addSubview:details];details.hidden=YES;view=details;
+    caption(@"Local IP",24,0,126);caption(@"Interface",172,0,116);
+    localAddressLabel=label(@"—",24,19,126,13,NO);
+    interfaceLabel=label(@"—",172,19,123,13,NO);
+    NSBox *separator=[[NSBox alloc]initWithFrame:NSMakeRect(156,2,1,36)];
+    separator.boxType=NSBoxSeparator;[details addSubview:separator];
+    footer=[[Sheet alloc]initWithFrame:NSMakeRect(0,359,312,49)];
+    [mainView addSubview:footer];view=footer;
+    divider(0);
+    refreshButton=button(@"arrow.clockwise",@" Check again",@selector(refresh:),14,10,113);
+    refreshSpinner=spinnerInButton(refreshButton,4);
+    feedback=label(@"",132,16,126,12,YES);feedback.textColor=NSColor.secondaryLabelColor;
+    NSButton *gear=button(@"gearshape",@"",@selector(settings:),262,10,40);gear.toolTip=@"Settings";gear.accessibilityLabel=gear.toolTip;view=mainView;
 }
 uint32_t ipi_next(void){
     while(!events.count){
@@ -683,9 +914,7 @@ void ipi_display(uint32_t s){
         current=s;
         state.stringValue=@[@"",@"Offline",@"Checking…",@"Online",@"Unverified"][s];
         dot.layer.backgroundColor=statusColor().CGColor;
-        ip.stringValue=address?:@"—";ip.toolTip=address;
-        ip.font=[NSFont monospacedSystemFontOfSize:address.length>16?13:18 weight:NSFontWeightSemibold];
-        copyButton.enabled=address!=nil && !stale;
+        displayPublicAddresses();
         if(!address){
             zone=city=flag=countryCode=nil;
             place.stringValue=s==1?@"No network connection":s==2?@"Looking up location…":@"HTTPS checks unavailable";
@@ -693,7 +922,7 @@ void ipi_display(uint32_t s){
             providerIP=nil;
         }
         if(tab==2 && settingsOpen)message(geoDelayed?@"Database delayed · retrying":place.stringValue);
-        clockText();if(stale)match.stringValue=@"Last known location";ageText();updateIcon();
+        clockText();if(stale)showZoneStatus(@"Last known location",NO);ageText();updateIcon();
     }
 }
 #ifdef IPI_QA
@@ -706,22 +935,36 @@ static void snapshot(NSString *file){
     [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[@"build.noindex/" stringByAppendingString:file] atomically:YES];
 }
 static void testPanel(void){
+    NSCAssert(([providerName(@{@"company":@"Linode",@"asn":@"AS63949 Akamai"}) isEqual:@"Linode"]),@"text ISP response");
+    NSCAssert([providerName(@{@"asn":@{@"org":@"Example ISP"}}) isEqual:@"Example ISP"],@"structured ISP response");
+    NSCAssert(sameIPAddress(@"2001:0db8::1",@"2001:db8::1") && !sameIPAddress(@"2001:db8::1",@"192.0.2.1"),@"compare provider address");
+    NSCAssert([kind.textColor isEqual:NSColor.secondaryLabelColor],@"gray missing network type");
     alignPanel();
     for(NSNumber *x in @[@340,@840,@985]){
         CGFloat tip;
         NSRect buttonRect=NSMakeRect(x.doubleValue,876,63,24);
-        NSRect panelRect=anchoredFrame(buttonRect,NSMakeRect(0,0,1080,900),NSMakeSize(312,386),&tip);
+        NSRect panelRect=anchoredFrame(buttonRect,NSMakeRect(0,0,1080,900),NSMakeSize(312,408),&tip);
         NSCAssert(fabs(panelRect.origin.x+tip-NSMidX(buttonRect))<0.01,@"arrow aligned");
     }
     handleLookup(@{@"ip":@"203.0.113.42",@"city":@"Tallinn",@"country":@"Estonia",@"country_code":@"EE",@"timezone":@"Europe/Tallinn"});
-    local.stringValue=@"192.168.1.24";latency.stringValue=@"24 ms";isp.stringValue=@"Telia Eesti";kind.stringValue=@"ISP";
+    latency.stringValue=@"24 ms";isp.stringValue=@"Telia Eesti";kind.stringValue=@"ISP";
     [samples addObjectsFromArray:@[@24,@27,@31,@22,@24,@33,@48,@27,@29,@30,@26,@33,@21,@26,@23,@24]];
     ipi_display(ipi_next());
     NSCAssert([flag isEqual:@"🇪🇪"] && [localTime.stringValue hasPrefix:@"Tallinn"],@"city/flag");
+    otherAddress=@"2001:db8::42";displayPublicAddresses();
+    NSCAssert([ip.toolTip isEqual:address] && [ip6.toolTip isEqual:otherAddress] && copy6.enabled,@"both address families");
+    otherAddress=@"2001:0db8:0042::1234";displayPublicAddresses();
+    NSCAssert([ip6.stringValue isEqual:@"2001:0db8…1234"] && [ip6.toolTip isEqual:otherAddress],@"compact IPv6 with full value available");
+    [moreButton performClick:nil];
+    NSCAssert(!details.hidden && !mainView.hidden && root.frame.size.height==458 && footer.frame.origin.y>=NSMaxY(details.frame),@"details expand inline");
+    [moreButton performClick:nil];
+    NSCAssert(details.hidden && root.frame.size.height==408,@"details collapse");
+    showSettings(NO);
     snapshot(@"network.png");
     handleLookup(@{@"ip":@"128.32.0.1",@"city":@"Berkeley",@"country":@"United States",@"country_code":@"US",@"timezone":@"America/Los_Angeles"});
     ipi_display(ipi_next());
-    macZone.stringValue=zone;match.stringValue=@"Time zones match";
+    macZone.stringValue=zone;showZoneStatus(@"Time zones match",YES);
+    NSCAssert(!matchIcon.hidden,@"matched zones show a check");
     localTime.stringValue=@"Berkeley · 09:41 · UTC−8";
     isp.stringValue=@"UC Berkeley";kind.stringValue=@"Education";
     snapshot(@"website.png");
@@ -737,7 +980,26 @@ static void testPanel(void){
     for(tab=0;tab<4;tab++){
         showSettings(YES);
         snapshot([NSString stringWithFormat:@"tab%ld.png",tab]);
+        if(tab==0){
+            NSSwitch *toggle=nil;
+            for(NSView *v in prefs.subviews)if([v.identifier isEqual:@"SyncTimeZone"])toggle=(NSSwitch*)v;
+            NSCAssert(toggle && !toggle.state && !syncIP,@"sync defaults off");
+            toggle.state=NSControlStateValueOn;[controller change:toggle];
+            NSCAssert([syncIP isEqual:address],@"enabling considers the current IP");
+            applyTrace(@{@"ip":@"203.0.113.43"});
+            NSCAssert(!syncIP,@"trace waits for a verified zone");
+            handleLookup(@{@"ip":@"203.0.113.43",@"timezone":@"invalid/zone"});
+            NSCAssert(!syncIP,@"invalid zone skipped");
+            handleLookup(@{@"ip":@"203.0.113.43",@"timezone":@"Europe/Tallinn"});
+            NSCAssert([syncIP isEqual:address],@"full lookup after trace triggers sync");
+            toggle.state=NSControlStateValueOff;[controller change:toggle];
+            handleLookup(@{@"ip":@"203.0.113.42",@"city":@"Tallinn",@"country_code":@"EE",@"timezone":@"Europe/Tallinn"});
+            NSCAssert(!syncIP,@"disabled switch skips sync");
+            while(events.count)ipi_display(ipi_next());
+        }
         if(tab==2){
+            setLoading(YES);NSCAssert(!settingsAction.enabled && !settingsSpinner.hidden,@"database check shows progress");
+            setLoading(NO);NSCAssert(settingsAction.enabled,@"database button restored");
             for(NSView *v in prefs.subviews)if([v.identifier isEqual:@"NetworkInfo"]){
                 ((NSSwitch*)v).state=NSControlStateValueOn;
                 [controller change:(NSSwitch*)v];
@@ -752,7 +1014,7 @@ static void testPanel(void){
         NSCAssert([prefs hitTest:NSMakePoint(27,prefs.frame.size.height-23)]==brand,@"logo hit target");
         NSCAssert(close && [prefs hitTest:NSMakePoint(286,23)]==close,@"close hit target");
         [close performClick:nil];
-        NSCAssert(!settingsOpen&&!mainView.hidden&&root.frame.size.height==386,@"settings dismissed");
+        NSCAssert(!settingsOpen&&!mainView.hidden&&root.frame.size.height==408,@"settings dismissed");
     }
     showSettings(NO);
     for(int i=0;i<layouts.count;i++){
@@ -777,11 +1039,10 @@ void ipi_init(void){
     testing=YES;defaults=[[NSUserDefaults alloc]initWithSuiteName:@"com.veronalabs.ipi.test"];
     [defaults removePersistentDomainForName:@"com.veronalabs.ipi.test"];
 #endif
-    [defaults registerDefaults:@{@"Layout":@5,@"Dot":@YES,@"Database":@0,@"Interval":@1}];
+    [defaults registerDefaults:@{@"Layout":@5,@"Dot":@YES,@"Database":@0}];
     layouts=@[@"Stacked",@"Inline",@"Flag only",@"Latency only",@"Provider",@"Flag + ping",@"IP",@"Time zone"];
     databases=@[@"IP2Location",@"MaxMind",@"DB-IP"];
     dbKeys=@[@"ip2location",@"maxmind",@"dbip"];
-    intervals=@[@30,@60,@300,@900];
     events=[NSMutableArray new];samples=[NSMutableArray new];controller=[Controller new];
     item=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     item.button.target=controller;item.button.action=@selector(toggle:);
@@ -798,17 +1059,24 @@ void ipi_init(void){
     monitor=nw_path_monitor_create();
     nw_path_monitor_set_queue(monitor,dispatch_get_main_queue());
     nw_path_monitor_set_update_handler(monitor,^(nw_path_t path){
-        resetRequests();if(probe)nw_connection_cancel(probe);probe=nil;
         [samples removeAllObjects];trace.needsDisplay=YES;latency.stringValue=@"—";address=nil;
         routed=nw_path_get_status(path)==nw_path_status_satisfied;
         __block NSString *iface=nil;
+        interfaceType=nil;
         nw_path_enumerate_interfaces(path,^bool(nw_interface_t i){
-            if(nw_path_uses_interface_type(path,nw_interface_get_type(i))){iface=@(nw_interface_get_name(i));return false;}return true;
+            nw_interface_type_t type=nw_interface_get_type(i);
+            if(!nw_path_uses_interface_type(path,type))return true;
+            iface=@(nw_interface_get_name(i));
+            if(type==nw_interface_type_wifi)interfaceType=@"Wi-Fi";
+            if(type==nw_interface_type_wired)interfaceType=@"Ethernet";
+            if(type==nw_interface_type_cellular)interfaceType=@"Cellular";
+            return false;
         });
-        local.stringValue=routed?localIP(iface):@"—";local.toolTip=local.stringValue;
-        check();
+        activeInterface=routed?iface:nil;
+        networkChanged();
     });
-    nw_path_monitor_start(monitor);schedule();
+    observeNetworkConfiguration();
+    nw_path_monitor_start(monitor);
     void (^automatic)(NSTimer*)=^(NSTimer *t){
         NSDate *last=[defaults objectForKey:@"LastUpdateCheck"];
         if([defaults boolForKey:@"Updates"] && (!last||-[last timeIntervalSinceNow]>86400))updateCheck();

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Ipi — IP address and latency in your Mac menu bar</title>
-<meta name="description" content="See your public IP, estimated location and connection status in your Mac menu bar. Copy your IP with one click.">
+<meta name="description" content="See your public IPv4 and IPv6, estimated location and latency in your Mac menu bar. Sync your Mac time zone when your network changes.">
 <link rel="canonical" href="https://ipi.veronalabs.com/">
 <link rel="icon" href="icons/mono.png">
 <link rel="stylesheet" href="style.css?v=6">
@@ -17,29 +17,30 @@
 <main>
 <section class="hero">
 <h1>Your connection,<br>at a glance<span>.</span></h1>
-<p>See your IP address, location and latency<br class="wide"> right in your Mac menu bar.</p>
+<p>See your IPv4, IPv6, location and latency<br class="wide"> right in your Mac menu bar.</p>
 
 <a class="download" href="Ipi.dmg" download><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>Download for Mac</a>
-<small>435 KB download · Apple silicon · <a href="#install">macOS 15+</a></small>
-<img id="preview" src="ipi.webp" width="1800" height="950" alt="Ipi’s menu bar panel showing sample network details for Berkeley, California, and 24 ms latency.">
+<small>442 KB download · Apple silicon · <a href="#install">macOS 15+</a></small>
+<img id="preview" src="ipi.webp?v=7" width="1800" height="950" alt="Ipi’s menu bar panel showing public IPv4 and IPv6, matching time zones in Berkeley, California, and 24 ms latency.">
 </section>
 <section class="flow" aria-label="Features">
-<article><h3>Copy your IP.</h3>Click once to copy your public address. Your local IP is right there when you need it.</article>
-<article><h3>Check your location.</h3>Switch networks or turn on a VPN to see where your public IP appears to be.</article>
-<article><h3>Watch latency.</h3>Keep the connection time beside the menu bar icon, or open Ipi to see recent readings.</article>
+<article><h3>Copy either IP.</h3>Copy your public IPv4 or full IPv6 with one click. Open More info for the local IP and active interface.</article>
+<article><h3>Follow network changes.</h3>Ipi checks when macOS reports a network change. Switch Wi-Fi or connect a VPN to see your new estimated location.</article>
+<article><h3>Sync your time zone.</h3>Turn on time-zone sync in General settings to set your Mac’s clock to the time zone estimated for your public IP.</article>
 </section>
 <section class="dark" id="privacy"><div class="wrap">
 <div class="eyebrow">Privacy</div><h2>Where does your<br>IP put you<span>?</span></h2>
-<p>Ipi asks <a href="https://geo.wp-statistics.com/">geo.wp-statistics.com</a> for your public IP and its estimated location. The service sees your IP address. Ipi doesn't ask for your Mac’s precise location.</p>
-<div class="facts"><div><strong>1 min</strong>Default background interval</div><div><strong>5 sec</strong>Between latency samples while open</div><div><strong>0</strong>Accounts required</div></div>
+<p>Ipi asks <a href="https://geo.wp-statistics.com/">geo.wp-statistics.com</a> for your public IP and its estimated location. Ipi asks ipify for the other address family. Each service sees the public IP used to reach it. Ipi doesn't ask for your Mac’s precise location.</p>
+<div class="facts"><div><strong>On change</strong>Network detection</div><div><strong>5 sec</strong>Between latency samples while open</div><div><strong>0</strong>Accounts required</div></div>
 <small>Optional ISP and network type lookups use ipapi.is, which sees your public IP when enabled. If the database is slow, Ipi checks your IP and country through the same host’s connection diagnostic. Ipi also checks when you open the panel or change networks. Latency measures the time to connect to the lookup server over TCP, including DNS resolution.</small>
 </div></section>
 <section class="wrap" id="install"><div class="eyebrow">Installation</div><h2>From download<br>to menu bar<span>.</span></h2>
 <p>Open the disk image and drag Ipi into Applications. Launch Ipi from Applications to eject the installer. Look for the flag and latency in your menu bar.</p>
 <a class="download" href="Ipi.dmg" download><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>Download for Mac</a>
-<small>Preview 0.5.1 · Apple silicon · macOS 15 or later</small>
+<small>Preview 0.6.0 · Apple silicon · macOS 15 or later</small>
 <small>This preview build is ad hoc signed and hasn’t been notarized. macOS may block it. <a href="https://support.apple.com/en-us/102445">Apple’s guidance ↗</a></small>
 <div class="faq">
+<details><summary>When does Ipi update my Mac’s time zone?</summary>Enable Sync Mac time zone with IP in General settings. Ipi checks your current IP and updates the time zone when a new IP has a different time zone. macOS may ask for administrator approval.</details>
 <details><summary>What does “Unverified” mean?</summary>Your Mac has a network connection, but Ipi couldn’t confirm internet access through the lookup service. A sign-in page or a temporary outage can cause this.</details>
 <details><summary>Why does the location show another city?</summary>IP location is an estimate. It can point to your internet provider’s network or a VPN exit server. Some addresses have only a country on record.</details>
 <details><summary>How do I show latency in the menu bar?</summary>Right-click Ipi in the menu bar, choose Settings, open Appearance and choose Flag + ping, Stacked, Inline or Latency only.</details>
