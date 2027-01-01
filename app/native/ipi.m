@@ -19,7 +19,7 @@ static NSTextField *localAddressLabel,*interfaceLabel;
 static NSButton *moreButton;
 static NSView *footer;
 static NSString *interfaceType;
-static NSMutableArray<NSNumber *> *events,*samples;
+static NSMutableArray<NSNumber *> *events;
 static nw_path_monitor_t monitor;
 static nw_connection_t probe;
 static NSURLSession *session;
@@ -37,21 +37,6 @@ static void emit(int e) {
        modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:NO];
 }
 static NSColor *mint(void){return [NSColor colorWithRed:.39 green:.88 blue:.72 alpha:1];}
-@interface Trace : NSView @end
-static Trace *trace;
-@implementation Trace
-- (void)drawRect:(NSRect)rect {
-    if(samples.count<2)return;
-    double peak=MAX(10,[[samples valueForKeyPath:@"@max.self"] doubleValue]);
-    NSBezierPath *path=[NSBezierPath bezierPath];
-    for(NSUInteger i=0;i<samples.count;i++){
-        NSPoint p=NSMakePoint(3+5*(16-samples.count+i),2+15*samples[i].doubleValue/peak);
-        if(i)[path lineToPoint:p]; else [path moveToPoint:p];
-    }
-    path.lineWidth=1.6; [mint() setStroke]; [path stroke];
-}
-@end
-
 static void updateLocalDetails(void){
     if(!details || details.hidden)return;
     NSString *addressText=nil;
@@ -194,10 +179,10 @@ static void syncTimeZone(void){
 static void ageText(void){
     if(stale){feedback.stringValue=@"Last known IP";return;}
     if(geoDelayed){feedback.stringValue=@"Location delayed";return;}
-    if(loading){feedback.stringValue=@"Checking…";return;}
-    if(current!=3){feedback.stringValue=current==4?@"Check failed":current==1?@"Offline":@"Checking…";return;}
+    if(loading){feedback.stringValue=@"";return;}
+    if(current!=3){feedback.stringValue=current==4?@"Check failed":current==1?@"Offline":@"";return;}
     NSInteger secs=-[lastCheck timeIntervalSinceNow];
-    feedback.stringValue=secs<10?@"Just checked":secs<60?[NSString stringWithFormat:@"%ld sec ago",secs]:[NSString stringWithFormat:@"%ld min ago",secs/60];
+    feedback.stringValue=secs<10?@"Just now":secs<60?[NSString stringWithFormat:@"%ld sec ago",secs]:[NSString stringWithFormat:@"%ld min ago",secs/60];
 }
 static NSColor *statusColor(void){
     return current==3?mint():current==1?NSColor.systemRedColor:NSColor.systemOrangeColor;
@@ -207,7 +192,7 @@ static void updateIcon(void){
     NSString *cc=countryCode?:@"—";
     NSString *symbol=flag.length?flag:cc;
     NSString *first=@"",*second=nil;
-    if(current==4 && samples.count)first=[@"? " stringByAppendingString:ms];
+    if(current==4 && ![ms isEqual:@"—"])first=[@"? " stringByAppendingString:ms];
     else if(current!=3)first=current==1?@"OFF":current==4?@"?":@"…";
     else switch(indexFor(@"Layout",layouts)){
         case 0:first=cc;second=ms;break;
@@ -255,9 +240,8 @@ static void ping(void){
         if(ok){
             long ms=MAX(1,lround((CACurrentMediaTime()-start)*1000));
             latency.stringValue=[NSString stringWithFormat:@"%ld ms",ms];
-            [samples addObject:@(ms)]; if(samples.count>16)[samples removeObjectAtIndex:0];
-        }else{latency.stringValue=@"—";[samples removeAllObjects];}
-        trace.needsDisplay=YES;updateIcon();
+        }else{latency.stringValue=@"—";}
+        updateIcon();
     };
     nw_connection_set_state_changed_handler(probe,^(nw_connection_state_t s,nw_error_t err){
         if(s==nw_connection_state_ready)finish(YES);
@@ -416,14 +400,14 @@ static NSProgressIndicator *spinnerInButton(NSButton *button,CGFloat x){
 }
 static void updateSpinners(void){
     if(loading)[refreshSpinner startAnimation:nil];else [refreshSpinner stopAnimation:nil];
-    refreshButton.imagePosition=loading?NSNoImage:NSImageLeading;
-    refreshButton.title=loading?@"     Checking…":@" Check again";
+    refreshButton.imagePosition=loading?NSNoImage:NSImageOnly;
+    refreshButton.accessibilityLabel=loading?@"Checking…":@"Check again";
     BOOL busy=tab==3?updateLoading:loading;
     if(busy)[settingsSpinner startAnimation:nil];else [settingsSpinner stopAnimation:nil];
     settingsAction.enabled=!busy;
 }
 static void setLoading(BOOL busy){
-    loading=busy;updateSpinners();
+    loading=busy;updateSpinners();ageText();
 }
 static void resetRequests(void){
     requestID++;retries=0;stale=geoDelayed=NO;setLoading(NO);
@@ -442,7 +426,7 @@ static void check(void){
     config.timeoutIntervalForRequest=12;config.timeoutIntervalForResource=16;
     lookupSession=[NSURLSession sessionWithConfiguration:config];
     NSUInteger token=++requestID;
-    setLoading(YES);ageText();
+    setLoading(YES);
     if(!address && current!=3)emit(2);
     __block BOOL geoDone=NO,traceDone=NO,started=NO;
     __block NSDictionary *fallback=nil;
@@ -878,9 +862,8 @@ static void mainPanel(void){
     zoneLabel=row(@"Time zone",148);localTime=row(@"Local time",176);macZone=row(@"Mac time zone",204);
     divider(233);
     isp=row(@"ISP / host",246);kind=row(@"Network type",274);
-    caption(@"Latency",17,300,90);latency=label(@"—",217,300,78,13,YES);
+    latency=row(@"Latency",300);
     latency.toolTip=@"TCP connection time to geo.wp-statistics.com:443, including DNS";
-    trace=[[Trace alloc]initWithFrame:NSMakeRect(111,299,85,21)];[view addSubview:trace];
     moreButton=button(nil,@"More info",@selector(details:),106,325,100);
     moreButton.alignment=NSTextAlignmentCenter;
     moreButton.font=[NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
@@ -895,9 +878,10 @@ static void mainPanel(void){
     footer=[[Sheet alloc]initWithFrame:NSMakeRect(0,359,312,49)];
     [mainView addSubview:footer];view=footer;
     divider(0);
-    refreshButton=button(@"arrow.clockwise",@" Check again",@selector(refresh:),14,10,113);
-    refreshSpinner=spinnerInButton(refreshButton,4);
-    feedback=label(@"",132,16,126,12,YES);feedback.textColor=NSColor.secondaryLabelColor;
+    refreshButton=button(@"arrow.clockwise",@"",@selector(refresh:),10,10,32);
+    refreshButton.toolTip=@"Check again";
+    refreshSpinner=spinnerInButton(refreshButton,9);
+    feedback=label(@"",46,16,200,12,NO);feedback.textColor=NSColor.secondaryLabelColor;
     NSButton *gear=button(@"gearshape",@"",@selector(settings:),262,10,40);gear.toolTip=@"Settings";gear.accessibilityLabel=gear.toolTip;view=mainView;
 }
 uint32_t ipi_next(void){
@@ -948,7 +932,6 @@ static void testPanel(void){
     }
     handleLookup(@{@"ip":@"203.0.113.42",@"city":@"Tallinn",@"country":@"Estonia",@"country_code":@"EE",@"timezone":@"Europe/Tallinn"});
     latency.stringValue=@"24 ms";isp.stringValue=@"Telia Eesti";kind.stringValue=@"ISP";
-    [samples addObjectsFromArray:@[@24,@27,@31,@22,@24,@33,@48,@27,@29,@30,@26,@33,@21,@26,@23,@24]];
     ipi_display(ipi_next());
     NSCAssert([flag isEqual:@"🇪🇪"] && [localTime.stringValue hasPrefix:@"Tallinn"],@"city/flag");
     otherAddress=@"2001:db8::42";displayPublicAddresses();
@@ -960,6 +943,12 @@ static void testPanel(void){
     [moreButton performClick:nil];
     NSCAssert(details.hidden && root.frame.size.height==408,@"details collapse");
     showSettings(NO);
+    setLoading(YES);
+    NSCAssert(!feedback.stringValue.length && !refreshSpinner.hidden,@"one refresh indicator");
+    snapshot(@"checking.png");
+    setLoading(NO);
+    NSCAssert([feedback.stringValue isEqual:@"Just now"],@"restore check age");
+    NSCAssert(refreshButton.imagePosition==NSImageOnly && !refreshButton.title.length,@"icon-only refresh");
     snapshot(@"network.png");
     handleLookup(@{@"ip":@"128.32.0.1",@"city":@"Berkeley",@"country":@"United States",@"country_code":@"US",@"timezone":@"America/Los_Angeles"});
     ipi_display(ipi_next());
@@ -1043,7 +1032,7 @@ void ipi_init(void){
     layouts=@[@"Stacked",@"Inline",@"Flag only",@"Latency only",@"Provider",@"Flag + ping",@"IP",@"Time zone"];
     databases=@[@"IP2Location",@"MaxMind",@"DB-IP"];
     dbKeys=@[@"ip2location",@"maxmind",@"dbip"];
-    events=[NSMutableArray new];samples=[NSMutableArray new];controller=[Controller new];
+    events=[NSMutableArray new];controller=[Controller new];
     item=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     item.button.target=controller;item.button.action=@selector(toggle:);
     [item.button sendActionOn:NSEventMaskLeftMouseUp|NSEventMaskRightMouseUp];
@@ -1059,7 +1048,7 @@ void ipi_init(void){
     monitor=nw_path_monitor_create();
     nw_path_monitor_set_queue(monitor,dispatch_get_main_queue());
     nw_path_monitor_set_update_handler(monitor,^(nw_path_t path){
-        [samples removeAllObjects];trace.needsDisplay=YES;latency.stringValue=@"—";address=nil;
+        latency.stringValue=@"—";address=nil;
         routed=nw_path_get_status(path)==nw_path_status_satisfied;
         __block NSString *iface=nil;
         interfaceType=nil;

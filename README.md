@@ -14,7 +14,7 @@ Requires Apple silicon and macOS 15 or later. Open Ipi.dmg, drag Ipi into Applic
 
 Ipi uses geo.wp-statistics.com to look up your IP, check connectivity and measure TCP connection time. Select IP2Location, MaxMind or DB-IP in Advanced. Location is approximate. Ipi checks ipify for the other public address family. The More info control below latency shows the local IP and active interface side by side. Optional ISP details use ipapi.is, which sees your public IP when enabled. Update checks use the GitHub Releases API. Ipi doesn't require Location Services or Accessibility access.
 
-Ipi checks when macOS reports a network change, when the Mac wakes, and when you open the panel or click Check again. A VPN that changes its exit server silently may require a manual check. Ipi shows the public address seen on its own connection.
+Ipi checks when macOS reports a network change, when the Mac wakes, and when you open the panel or click the refresh icon. A VPN that changes its exit server silently may require a manual check. Ipi shows the public address seen on its own connection.
 
 In Settings → General, enable **Sync Mac time zone with IP** to apply the current IP’s estimated time zone and update it when your public IP changes. macOS may request administrator approval when the time zone changes. If sync fails, turn the option off and on to retry.
 
