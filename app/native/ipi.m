@@ -24,7 +24,6 @@ static nw_path_monitor_t monitor;
 static nw_connection_t probe;
 static NSURLSession *session;
 
-static NSTimer *timer;
 static NSString *address;
 static BOOL routed;
 static NSUInteger notice;
@@ -77,6 +76,9 @@ static BOOL geoDelayed,stale;
 static NSUInteger requestID,retries;
 static NSURLSessionDataTask *geoTask,*traceTask;
 static NSArray *layouts,*databases,*dbKeys;
+static BOOL screensAsleep;
+static NSTimer *latencyTimer;
+static void updateLatencyTimer(void);
 #include "panel.h"
 static void check(void);
 static void showSettings(BOOL visible);
@@ -187,14 +189,18 @@ static void ageText(void){
 static NSColor *statusColor(void){
     return current==3?mint():current==1?NSColor.systemRedColor:NSColor.systemOrangeColor;
 }
+static BOOL showsLatency(NSInteger layout){
+    return layout==0 || layout==1 || layout==3 || layout==4 || layout==5;
+}
 static void updateIcon(void){
+    NSInteger layout=indexFor(@"Layout",layouts);
     NSString *ms=latency.stringValue?:@"—";
     NSString *cc=countryCode?:@"—";
     NSString *symbol=flag.length?flag:cc;
     NSString *first=@"",*second=nil;
     if(current==4 && ![ms isEqual:@"—"])first=[@"? " stringByAppendingString:ms];
     else if(current!=3)first=current==1?@"OFF":current==4?@"?":@"…";
-    else switch(indexFor(@"Layout",layouts)){
+    else switch(layout){
         case 0:first=cc;second=ms;break;
         case 1:first=[NSString stringWithFormat:@"%@  %@",cc,ms];break;
         case 2:first=symbol;break;
@@ -211,8 +217,18 @@ static void updateIcon(void){
     item.button.toolTip=[NSString stringWithFormat:@"Ipi · %@ · %@",state.stringValue,title];
     item.button.accessibilityLabel=item.button.toolTip;
     NSFont *font=[NSFont monospacedDigitSystemFontOfSize:second?9.5:12 weight:NSFontWeightSemibold];
-    CGFloat width=ceil(MAX([first sizeWithAttributes:@{NSFontAttributeName:font}].width,[second sizeWithAttributes:@{NSFontAttributeName:font}].width));
-    width=MIN(width,second?108:325);
+    // Reserve the entire four-digit range of the four-second TCP probe.
+    BOOL timed=current==4 || (current==3 && showsLatency(layout));
+    NSString *prefix=@"";
+    if(current==4)prefix=@"? ";
+    else if(layout==1)prefix=[cc stringByAppendingString:@"  "];
+    else if(layout==4 || layout==5)prefix=[symbol stringByAppendingString:layout==4?@"  ":@" "];
+    NSDictionary *metrics=@{NSFontAttributeName:font};
+    CGFloat slot=ceil([@"8888 ms" sizeWithAttributes:metrics].width);
+    CGFloat line=ceil([prefix sizeWithAttributes:metrics].width)+slot;
+    CGFloat width=timed?line:[first sizeWithAttributes:metrics].width;
+    if(second)width=MAX(width,[first sizeWithAttributes:metrics].width);
+    width=MIN(ceil(width),second?108:325);
     CGFloat margin=show?11:0;
     NSColor *indicator=statusColor();
     NSImage *img=[NSImage imageWithSize:NSMakeSize(width+margin+2,22) flipped:NO drawingHandler:^BOOL(NSRect rect){
@@ -220,15 +236,26 @@ static void updateIcon(void){
         NSMutableParagraphStyle *style=[NSMutableParagraphStyle new];
         style.alignment=NSTextAlignmentCenter;style.lineBreakMode=NSLineBreakByTruncatingTail;
         NSDictionary *attr=@{NSFontAttributeName:font,NSForegroundColorAttributeName:NSColor.labelColor,NSParagraphStyleAttributeName:style};
-        [first drawInRect:NSMakeRect(margin,second?10:3,width+2,second?12:16) withAttributes:attr];
-        if(second)[second drawInRect:NSMakeRect(margin,0,width+2,12) withAttributes:attr];
+        if(second || !timed)
+            [first drawInRect:NSMakeRect(margin,second?10:3,width+2,second?12:16) withAttributes:attr];
+        if(timed){
+            CGFloat x=margin+1+floor((width-line)/2),y=second?0:3,h=second?12:16;
+            if(prefix.length)[prefix drawInRect:NSMakeRect(x,y,line-slot,h) withAttributes:attr];
+            style.alignment=NSTextAlignmentRight;
+            [ms drawInRect:NSMakeRect(x+line-slot,y,slot,h) withAttributes:attr];
+        }
         return YES;
     }];
+    BOOL resized=item.button.image.size.width!=img.size.width;
     item.button.image=img;item.button.imagePosition=NSImageOnly;
-    if(pop.visible)dispatch_async(dispatch_get_main_queue(),^{alignIfOpen();});
+    if(resized && pop.visible)dispatch_async(dispatch_get_main_queue(),^{alignIfOpen();});
+}
+static BOOL needsProbe(void){
+    return (pop.visible && !settingsOpen) || current==4 ||
+           (current==3 && showsLatency(indexFor(@"Layout",layouts)));
 }
 static void ping(void){
-    if(!routed || probe)return;
+    if(!routed || screensAsleep || probe)return;
     nw_parameters_t params=nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL,NW_PARAMETERS_DEFAULT_CONFIGURATION);
     probe=nw_connection_create(nw_endpoint_create_host(host.UTF8String,"443"),params);
     nw_connection_set_queue(probe,dispatch_get_main_queue());
@@ -237,11 +264,11 @@ static void ping(void){
     void (^finish)(BOOL)=^(BOOL ok){
         if(!probe || weakProbe!=probe)return;
         nw_connection_cancel(probe);probe=nil;
-        if(ok){
-            long ms=MAX(1,lround((CACurrentMediaTime()-start)*1000));
-            latency.stringValue=[NSString stringWithFormat:@"%ld ms",ms];
-        }else{latency.stringValue=@"—";}
-        updateIcon();
+        long ms=MAX(1,lround((CACurrentMediaTime()-start)*1000));
+        NSString *value=ok?[NSString stringWithFormat:@"%ld ms",ms]:@"—";
+        if([latency.stringValue isEqual:value])return;
+        latency.stringValue=value;
+        if(current==4 || (current==3 && showsLatency(indexFor(@"Layout",layouts))))updateIcon();
     };
     nw_connection_set_state_changed_handler(probe,^(nw_connection_state_t s,nw_error_t err){
         if(s==nw_connection_state_ready)finish(YES);
@@ -249,6 +276,19 @@ static void ping(void){
     });
     nw_connection_start(probe);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,4*NSEC_PER_SEC),dispatch_get_main_queue(),^{finish(NO);});
+}
+static void updateLatencyTimer(void){
+    if(screensAsleep || !routed || !needsProbe()){
+        [latencyTimer invalidate];latencyTimer=nil;
+        return;
+    }
+    if(latencyTimer)return;
+    latencyTimer=[NSTimer timerWithTimeInterval:2 repeats:YES block:^(NSTimer *t){
+        if(pop.visible && !settingsOpen){clockText();ageText();}
+        if(needsProbe())ping();
+    }];
+    latencyTimer.tolerance=0.2;
+    [NSRunLoop.mainRunLoop addTimer:latencyTimer forMode:NSRunLoopCommonModes];
 }
 static NSURLSessionDataTask *requestJSON(NSURLSession *client,NSString *url,void (^callback)(NSDictionary *)){
     NSURL *target=[NSURL URLWithString:url];
@@ -489,7 +529,14 @@ static void observeNetworkConfiguration(void){
         SCDynamicStoreSetNotificationKeys(networkStore,NULL,(__bridge CFArrayRef)patterns);
         SCDynamicStoreSetDispatchQueue(networkStore,dispatch_get_main_queue());
     }
-    [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidWakeNotification
+    NSNotificationCenter *workspace=NSWorkspace.sharedWorkspace.notificationCenter;
+    [workspace addObserverForName:NSWorkspaceScreensDidSleepNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
+        screensAsleep=YES;updateLatencyTimer();
+    }];
+    [workspace addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
+        screensAsleep=NO;updateLatencyTimer();
+    }];
+    [workspace addObserverForName:NSWorkspaceDidWakeNotification
         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){networkChanged();}];
 }
 static void message(NSString *s){
@@ -547,9 +594,7 @@ static Controller *controller;
     showSettings(settings);clockText();ageText();
     if(testing)return;
     presentPanel();
-    check();
-    [timer invalidate];
-    timer=[NSTimer scheduledTimerWithTimeInterval:5 repeats:YES block:^(NSTimer *t){clockText();ageText();ping();}];
+    updateLatencyTimer();
 }
 - (void)openSettings:(id)sender {
     [self openPanel:YES];
@@ -597,7 +642,7 @@ static Controller *controller;
 - (void)choose:(NSPopUpButton*)sender{
     NSString *key=sender.tag==1?@"Layout":@"Database";
     [defaults setInteger:sender.indexOfSelectedItem forKey:key];
-    if(sender.tag==1)updateIcon();
+    if(sender.tag==1){updateIcon();updateLatencyTimer();}
     if(sender.tag==2){resetRequests();check();showSettings(YES);message(@"Checking…");}
 }
 - (void)change:(NSSwitch*)sender{
@@ -743,6 +788,7 @@ static void primary(NSString *text,SEL action,int y){
 }
 static void showSettings(BOOL visible){
     settingsOpen=visible;mainView.hidden=visible;
+    updateLatencyTimer();
     [settingsSpinner stopAnimation:nil];settingsSpinner=nil;settingsAction=nil;
     [prefs removeFromSuperview];settingsMessage=nil;
     int height=visible?((int[]){273,216,306,408})[tab]:(details.hidden?408:458);
@@ -896,6 +942,7 @@ uint32_t ipi_next(void){
 void ipi_display(uint32_t s){
     @autoreleasepool {
         current=s;
+        updateLatencyTimer();
         state.stringValue=@[@"",@"Offline",@"Checking…",@"Online",@"Unverified"][s];
         dot.layer.backgroundColor=statusColor().CGColor;
         displayPublicAddresses();
@@ -1008,8 +1055,30 @@ static void testPanel(void){
     showSettings(NO);
     for(int i=0;i<layouts.count;i++){
         [defaults setInteger:i forKey:@"Layout"];updateIcon();
-        NSCAssert(item.button.image.size.width>10,@"status image");
+        CGFloat width=item.button.image.size.width;
+        NSCAssert(width>10,@"status image");
+        NSCAssert(needsProbe()==(i!=2 && i!=6 && i!=7),@"background sampling follows layout");
+        for(NSString *value in @[@"1 ms",@"951 ms",@"1040 ms",@"—"]){
+            latency.stringValue=value;updateIcon();
+            NSCAssert(item.button.image.size.width==width,@"latency must not move menu items");
+        }
     }
+    routed=YES;
+    [defaults setInteger:5 forKey:@"Layout"];updateLatencyTimer();
+    NSCAssert(latencyTimer.valid,@"visible menu latency starts timer");
+    screensAsleep=YES;updateLatencyTimer();
+    NSCAssert(!latencyTimer,@"screen sleep pauses sampling");
+    screensAsleep=NO;updateLatencyTimer();
+    NSCAssert(latencyTimer.valid,@"screen wake resumes sampling");
+    routed=NO;updateLatencyTimer();
+    NSCAssert(!latencyTimer,@"offline pauses sampling");
+    // A check without a route would enqueue an offline event.
+    NSUInteger pending=events.count;
+    testing=NO;
+    [controller openPanel:NO];dismissPanel();
+    [controller openPanel:YES];dismissPanel();
+    testing=YES;showSettings(NO);
+    NSCAssert(events.count==pending && !loading && !probe,@"opening panels must not refresh");
     NSCAssert(!traceFields(@"<html>sign in</html>"),@"reject captive login");
     applyTrace(traceFields(@"ip=203.0.113.42\nloc=EE\n"));ipi_display(ipi_next());
     NSCAssert(current==3 && [city isEqual:@"Tallinn"] && geoDelayed,@"retain verified location");

@@ -1,6 +1,6 @@
 Package {
     name: "ipi"
-    version: "0.6.1"
+    version: "0.6.2"
     entry: "ipi.main"
     ffi: Ffi {
         symbols: ["ipi_*"]

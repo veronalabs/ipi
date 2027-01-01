@@ -72,10 +72,10 @@ static void initPanel(void){
     [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){if(pop.visible)dismissPanel();}];
 }
 static void dismissPanel(void){
-    [timer invalidate];timer=nil;
     if(outsideClicks){[NSEvent removeMonitor:outsideClicks];outsideClicks=nil;}
     [item.button highlight:NO];
     [pop orderOut:nil];
+    updateLatencyTimer();
 }
 static void presentPanel(void){
     alignPanel();

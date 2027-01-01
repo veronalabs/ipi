@@ -20,7 +20,7 @@
 <p>See your IPv4, IPv6, location and latency<br class="wide"> right in your Mac menu bar.</p>
 
 <a class="download" href="Ipi.dmg" download><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>Download for Mac</a>
-<small>441 KB download · Apple silicon · <a href="#install">macOS 15+</a></small>
+<small>442 KB download · Apple silicon · <a href="#install">macOS 15+</a></small>
 <img id="preview" src="ipi.webp?v=8" width="1800" height="950" alt="Ipi’s menu bar panel showing public IPv4 and IPv6, matching time zones in Berkeley, California, and 24 ms latency.">
 </section>
 <section class="flow" aria-label="Features">
@@ -31,13 +31,13 @@
 <section class="dark" id="privacy"><div class="wrap">
 <div class="eyebrow">Privacy</div><h2>Where does your<br>IP put you<span>?</span></h2>
 <p>Ipi asks <a href="https://geo.wp-statistics.com/">geo.wp-statistics.com</a> for your public IP and its estimated location. Ipi asks ipify for the other address family. Each service sees the public IP used to reach it. Ipi doesn't ask for your Mac’s precise location.</p>
-<div class="facts"><div><strong>On change</strong>Network detection</div><div><strong>5 sec</strong>Between latency samples while open</div><div><strong>0</strong>Accounts required</div></div>
-<small>Optional ISP and network type lookups use ipapi.is, which sees your public IP when enabled. If the database is slow, Ipi checks your IP and country through the same host’s connection diagnostic. Ipi also checks when you open the panel or change networks. Latency measures the time to connect to the lookup server over TCP, including DNS resolution.</small>
+<div class="facts"><div><strong>On change</strong>Network detection</div><div><strong>2 sec</strong>Between samples when latency is visible</div><div><strong>0</strong>Accounts required</div></div>
+<small>Optional ISP and network type lookups use ipapi.is, which sees your public IP when enabled. If the database is slow, Ipi checks your IP and country through the same host’s connection diagnostic. Opening the panel shows cached results. Ipi checks your IP on network changes, wake, or manual refresh. Latency measures the time to connect to the lookup server over TCP, including DNS resolution.</small>
 </div></section>
 <section class="wrap" id="install"><div class="eyebrow">Installation</div><h2>From download<br>to menu bar<span>.</span></h2>
 <p>Open the disk image and drag Ipi into Applications. Launch Ipi from Applications to eject the installer. Look for the flag and latency in your menu bar.</p>
 <a class="download" href="Ipi.dmg" download><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>Download for Mac</a>
-<small>Preview 0.6.1 · Apple silicon · macOS 15 or later</small>
+<small>Preview 0.6.2 · Apple silicon · macOS 15 or later</small>
 <small>This preview build is ad hoc signed and hasn’t been notarized. macOS may block it. <a href="https://support.apple.com/en-us/102445">Apple’s guidance ↗</a></small>
 <div class="faq">
 <details><summary>When does Ipi update my Mac’s time zone?</summary>Enable Sync Mac time zone with IP in General settings. Ipi checks your current IP and updates the time zone when a new IP has a different time zone. macOS may ask for administrator approval.</details>
