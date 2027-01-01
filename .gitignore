@@ -12,3 +12,4 @@ site/icons/*
 !site/icons/mono.png
 site/icon.svg
 site/ipi-us.png
+site/tests/__pycache__/

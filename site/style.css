@@ -34,7 +34,7 @@ footer .license{color:#62676a}
 @media(max-width:720px){
 nav,footer{gap:16px;font-size:13px}.brand{font-size:21px;gap:4px}.brand img{width:31px;height:31px}
 .wide{display:none}
-#preview{margin-top:32px;border-radius:18px;height:clamp(340px,110vw,450px);object-fit:cover;object-position:50% center}
+#preview{margin-top:32px;border-radius:18px;height:auto}
 .flow{display:grid;gap:23px;padding:34px 0 64px}.wrap{padding:64px 0}.facts{display:grid;gap:18px;font-size:15px}.facts strong{font-size:35px}small{font-size:13px}summary{font-size:18px}
 }
 
