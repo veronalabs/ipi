@@ -21,7 +21,8 @@ static NSView *footer;
 static NSString *interfaceType;
 static NSMutableArray<NSNumber *> *events;
 static nw_path_monitor_t monitor;
-static nw_connection_t probe;
+static NSURLSessionDataTask *probe;
+static NSURLSession *latencySession;
 static NSURLSession *session;
 
 static NSString *address;
@@ -78,6 +79,9 @@ static NSURLSessionDataTask *geoTask,*traceTask;
 static NSArray *layouts,*databases,*dbKeys;
 static BOOL screensAsleep;
 static NSTimer *latencyTimer;
+static NSString *lastLatency;
+static double latencyTime;
+static BOOL latencyMissed;
 static void updateLatencyTimer(void);
 #include "panel.h"
 static void check(void);
@@ -194,7 +198,8 @@ static BOOL showsLatency(NSInteger layout){
 }
 static void updateIcon(void){
     NSInteger layout=indexFor(@"Layout",layouts);
-    NSString *ms=latency.stringValue?:@"—";
+    NSString *ms=lastLatency?:(routed?@"…":@"—");
+    BOOL cached=lastLatency && latencyMissed;
     NSString *cc=countryCode?:@"—";
     NSString *symbol=flag.length?flag:cc;
     NSString *first=@"",*second=nil;
@@ -214,10 +219,12 @@ static void updateIcon(void){
     // Draw both stacked lines at the actual menu bar height.
     BOOL show=[defaults boolForKey:@"Dot"];
     NSString *title=[second length]?[NSString stringWithFormat:@"%@, %@",first,second]:first;
+    if(cached && (current==4 || (current==3 && showsLatency(layout))))
+        title=[title stringByAppendingString:@" (last measured)"];
     item.button.toolTip=[NSString stringWithFormat:@"Ipi · %@ · %@",state.stringValue,title];
     item.button.accessibilityLabel=item.button.toolTip;
     NSFont *font=[NSFont monospacedDigitSystemFontOfSize:second?9.5:12 weight:NSFontWeightSemibold];
-    // Reserve the entire four-digit range of the four-second TCP probe.
+    // Reserve the entire four-digit range of the HTTPS probe.
     BOOL timed=current==4 || (current==3 && showsLatency(layout));
     NSString *prefix=@"";
     if(current==4)prefix=@"? ";
@@ -254,37 +261,71 @@ static BOOL needsProbe(void){
     return (pop.visible && !settingsOpen) || current==4 ||
            (current==3 && showsLatency(indexFor(@"Layout",layouts)));
 }
+static void displayLatency(double now){
+    long age=MAX(0,(long)(now-latencyTime));
+    if(lastLatency && age>=10)latencyMissed=YES;
+    NSString *value=lastLatency?:(!routed?@"—":latencyMissed?@"Retrying…":@"Measuring…");
+    if(lastLatency && latencyMissed){
+        long amount=age<60?age:age<3600?age/60:age/3600;
+        NSString *unit=age<60?@"s":age<3600?@"min":@"h";
+        value=[NSString stringWithFormat:@"%@ · %ld %@ ago",lastLatency,amount,unit];
+    }
+    if([latency.stringValue isEqual:value])return;
+    latency.stringValue=value;
+    if(current==4 || (current==3 && showsLatency(indexFor(@"Layout",layouts))))updateIcon();
+}
+static void recordLatency(long ms,double now){
+    latencyMissed=ms<=0;
+    if(ms>0){
+        lastLatency=[NSString stringWithFormat:@"%ld ms",ms];
+        latencyTime=now;
+    }
+    displayLatency(now);
+}
+static void resetLatency(void){
+    [probe cancel];
+    [latencySession invalidateAndCancel];latencySession=nil;
+    probe=nil;
+    lastLatency=nil;
+    latencyMissed=NO;
+    displayLatency(CACurrentMediaTime());
+}
 static void ping(void){
     if(!routed || screensAsleep || probe)return;
-    nw_parameters_t params=nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL,NW_PARAMETERS_DEFAULT_CONFIGURATION);
-    probe=nw_connection_create(nw_endpoint_create_host(host.UTF8String,"443"),params);
-    nw_connection_set_queue(probe,dispatch_get_main_queue());
-    __weak nw_connection_t weakProbe=probe;
+    // Reuse the HTTPS connection so each sample need not open a new proxy tunnel.
+    if(!latencySession){
+        NSURLSessionConfiguration *config=NSURLSessionConfiguration.ephemeralSessionConfiguration;
+        config.URLCache=nil;
+        config.HTTPCookieStorage=nil;
+        config.timeoutIntervalForResource=9;
+        latencySession=[NSURLSession sessionWithConfiguration:config];
+    }
+    NSMutableURLRequest *request=[NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://geo.wp-statistics.com/"]];
+    request.HTTPMethod=@"HEAD";
+    [request setValue:@"text/html" forHTTPHeaderField:@"Accept"];
     double start=CACurrentMediaTime();
-    void (^finish)(BOOL)=^(BOOL ok){
-        if(!probe || weakProbe!=probe)return;
-        nw_connection_cancel(probe);probe=nil;
-        long ms=MAX(1,lround((CACurrentMediaTime()-start)*1000));
-        NSString *value=ok?[NSString stringWithFormat:@"%ld ms",ms]:@"—";
-        if([latency.stringValue isEqual:value])return;
-        latency.stringValue=value;
-        if(current==4 || (current==3 && showsLatency(indexFor(@"Layout",layouts))))updateIcon();
-    };
-    nw_connection_set_state_changed_handler(probe,^(nw_connection_state_t s,nw_error_t err){
-        if(s==nw_connection_state_ready)finish(YES);
-        if(s==nw_connection_state_failed)finish(NO);
-    });
-    nw_connection_start(probe);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,4*NSEC_PER_SEC),dispatch_get_main_queue(),^{finish(NO);});
+    __block __weak NSURLSessionDataTask *pending;
+    probe=[latencySession dataTaskWithRequest:request completionHandler:^(NSData *data,NSURLResponse *response,NSError *error){
+        double end=CACurrentMediaTime();
+        BOOL ok=!error && [response.URL isEqual:request.URL] && [(NSHTTPURLResponse *)response statusCode]==200;
+        dispatch_async(dispatch_get_main_queue(),^{
+            if(!probe || pending!=probe)return;
+            probe=nil;
+            recordLatency(ok?MAX(1,lround((end-start)*1000)):0,end);
+        });
+    }];
+    pending=probe;
+    [probe resume];
 }
 static void updateLatencyTimer(void){
     if(screensAsleep || !routed || !needsProbe()){
         [latencyTimer invalidate];latencyTimer=nil;
         return;
     }
+    displayLatency(CACurrentMediaTime());
     if(latencyTimer)return;
     latencyTimer=[NSTimer timerWithTimeInterval:2 repeats:YES block:^(NSTimer *t){
-        if(pop.visible && !settingsOpen){clockText();ageText();}
+        if(pop.visible && !settingsOpen){clockText();ageText();displayLatency(CACurrentMediaTime());}
         if(needsProbe())ping();
     }];
     latencyTimer.tolerance=0.2;
@@ -377,6 +418,7 @@ static void handleLookup(NSDictionary *d){
     if(!value||!(inet_pton(AF_INET,value.UTF8String,buf)||inet_pton(AF_INET6,value.UTF8String,buf))){
         address=nil;emit(4);return;
     }
+    if(address && ![address isEqual:value])resetLatency();
     address=value;lastCheck=NSDate.date;stale=NO;geoDelayed=NO;
     if(syncIP && ![syncIP isEqual:value])resetZoneSync();
     notifyChange();previousIP=value;
@@ -392,7 +434,7 @@ static void handleLookup(NSDictionary *d){
     place.toolTip=[NSString stringWithFormat:@"Estimated location for %@",address];
     lookupOtherFamily();loadProvider();emit(3);
 }
-// A TCP handshake measures latency. Only a valid HTTPS response establishes connectivity.
+// Only a verified IP lookup or trace establishes connectivity.
 static BOOL validAddress(NSString *value){
     unsigned char buf[16];
     return value && (inet_pton(AF_INET,value.UTF8String,buf)||inet_pton(AF_INET6,value.UTF8String,buf));
@@ -507,8 +549,7 @@ static void check(void){
 // Path, tunnel and proxy changes often arrive in a burst during one VPN switch.
 static void networkChanged(void){
     resetRequests();
-    if(probe)nw_connection_cancel(probe);
-    probe=nil;
+    resetLatency();
     address=otherAddress=nil;requestedFamily=0;
     updateLocalDetails();
     emit(routed?2:1);
@@ -909,7 +950,7 @@ static void mainPanel(void){
     divider(233);
     isp=row(@"ISP / host",246);kind=row(@"Network type",274);
     latency=row(@"Latency",300);
-    latency.toolTip=@"TCP connection time to geo.wp-statistics.com:443, including DNS";
+    latency.toolTip=@"HTTPS response time from geo.wp-statistics.com, including connection setup when needed";
     moreButton=button(nil,@"More info",@selector(details:),106,325,100);
     moreButton.alignment=NSTextAlignmentCenter;
     moreButton.font=[NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
@@ -978,7 +1019,7 @@ static void testPanel(void){
         NSCAssert(fabs(panelRect.origin.x+tip-NSMidX(buttonRect))<0.01,@"arrow aligned");
     }
     handleLookup(@{@"ip":@"203.0.113.42",@"city":@"Tallinn",@"country":@"Estonia",@"country_code":@"EE",@"timezone":@"Europe/Tallinn"});
-    latency.stringValue=@"24 ms";isp.stringValue=@"Telia Eesti";kind.stringValue=@"ISP";
+    lastLatency=latency.stringValue=@"24 ms";latencyTime=CACurrentMediaTime();isp.stringValue=@"Telia Eesti";kind.stringValue=@"ISP";
     ipi_display(ipi_next());
     NSCAssert([flag isEqual:@"🇪🇪"] && [localTime.stringValue hasPrefix:@"Tallinn"],@"city/flag");
     otherAddress=@"2001:db8::42";displayPublicAddresses();
@@ -1059,13 +1100,33 @@ static void testPanel(void){
         NSCAssert(width>10,@"status image");
         NSCAssert(needsProbe()==(i!=2 && i!=6 && i!=7),@"background sampling follows layout");
         for(NSString *value in @[@"1 ms",@"951 ms",@"1040 ms",@"—"]){
-            latency.stringValue=value;updateIcon();
+            lastLatency=latency.stringValue=value;updateIcon();
             NSCAssert(item.button.image.size.width==width,@"latency must not move menu items");
         }
     }
     routed=YES;
     [defaults setInteger:5 forKey:@"Layout"];updateLatencyTimer();
     NSCAssert(latencyTimer.valid,@"visible menu latency starts timer");
+    recordLatency(419,100);
+    CGFloat menuWidth=item.button.image.size.width;
+    NSData *liveImage=item.button.image.TIFFRepresentation;
+    recordLatency(0,104);
+    NSCAssert([liveImage isEqual:item.button.image.TIFFRepresentation],@"cached latency keeps full contrast");
+    NSCAssert([latency.stringValue isEqual:@"419 ms · 4 s ago"] && [item.button.toolTip hasSuffix:@"419 ms (last measured)"],@"identify cached reading");
+    NSCAssert(item.button.image.size.width==menuWidth,@"cached reading keeps menu width");
+    recordLatency(419,105);
+    NSCAssert([latency.stringValue isEqual:@"419 ms"],@"identical success resets age");
+    recordLatency(0,114);
+    NSCAssert([latency.stringValue isEqual:@"419 ms · 9 s ago"],@"retain recent reading");
+    recordLatency(0,115);
+    recordLatency(0,230);
+    NSCAssert([latency.stringValue isEqual:@"419 ms · 2 min ago"] && item.button.image.size.width==menuWidth,@"keep last reading through extended failures");
+    recordLatency(21,231);
+    NSCAssert([latency.stringValue isEqual:@"21 ms"] && [item.button.toolTip hasSuffix:@"21 ms"],@"successful probe restores live display");
+    resetLatency();
+    NSCAssert(!lastLatency && [latency.stringValue isEqual:@"Measuring…"],@"new network starts fresh");
+    recordLatency(0,232);
+    NSCAssert([latency.stringValue isEqual:@"Retrying…"],@"no measurement on new network");
     screensAsleep=YES;updateLatencyTimer();
     NSCAssert(!latencyTimer,@"screen sleep pauses sampling");
     screensAsleep=NO;updateLatencyTimer();
@@ -1117,7 +1178,6 @@ void ipi_init(void){
     monitor=nw_path_monitor_create();
     nw_path_monitor_set_queue(monitor,dispatch_get_main_queue());
     nw_path_monitor_set_update_handler(monitor,^(nw_path_t path){
-        latency.stringValue=@"—";address=nil;
         routed=nw_path_get_status(path)==nw_path_status_satisfied;
         __block NSString *iface=nil;
         interfaceType=nil;
